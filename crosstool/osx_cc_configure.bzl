@@ -20,6 +20,44 @@ load(
 )
 load("@bazel_tools//tools/osx:xcode_configure.bzl", "run_xcode_locator")
 
+_INC_DIR_MARKER_BEGIN = "#include <...>"
+
+# OSX add " (framework directory)" at the end of line, strip it.
+_OSX_FRAMEWORK_SUFFIX = " (framework directory)"
+_OSX_FRAMEWORK_SUFFIX_LEN = len(_OSX_FRAMEWORK_SUFFIX)
+
+def _cxx_inc_convert(path):
+    """Convert path returned by cc -E xc++ in a complete path. Doesn't %-escape the path!"""
+    path = path.strip()
+    if path.endswith(_OSX_FRAMEWORK_SUFFIX):
+        path = path[:-_OSX_FRAMEWORK_SUFFIX_LEN].strip()
+    return path
+
+def _get_cxx_include_directories(repository_ctx, lang_flag, additional_flags = []):
+    """Compute the list of C++ include directories."""
+    result = _xcrun(repository_ctx, "clang", "-E", lang_flag, "-", "-v")
+    index1 = result.stderr.find(_INC_DIR_MARKER_BEGIN)
+    if index1 == -1:
+        return []
+    index1 = result.stderr.find("\n", index1)
+    if index1 == -1:
+        return []
+    index2 = result.stderr.rfind("\n ")
+    if index2 == -1 or index2 < index1:
+        return []
+    index2 = result.stderr.find("\n", index2 + 1)
+    if index2 == -1:
+        inc_dirs = result.stderr[index1 + 1:]
+    else:
+        inc_dirs = result.stderr[index1 + 1:index2].strip()
+
+    inc_directories = [
+        _cxx_inc_convert(p)
+        for p in inc_dirs.split("\n")
+    ]
+
+    return inc_directories
+
 def _get_escaped_xcode_cxx_inc_directories(repository_ctx, xcode_toolchains):
     """Compute the list of default C++ include paths on Xcode-enabled darwin.
 
@@ -49,7 +87,7 @@ def _get_escaped_xcode_cxx_inc_directories(repository_ctx, xcode_toolchains):
 
     return include_dirs
 
-def _succeeds(repository_ctx, *args):
+def _xcrun(repository_ctx, *args):
     env = repository_ctx.os.environ
     result = repository_ctx.execute([
         "env",
@@ -60,6 +98,10 @@ def _succeeds(repository_ctx, *args):
         "macosx",
     ] + list(args))
 
+    return result
+
+def _succeeds(repository_ctx, *args):
+    result = _xcrun(repository_ctx, *args)
     return result.return_code == 0
 
 def _copy_file(repository_ctx, src, dest):
@@ -107,6 +149,11 @@ def configure_osx_toolchain(repository_ctx):
         features.append("no_warn_duplicate_libraries")
 
     escaped_include_paths = _get_escaped_xcode_cxx_inc_directories(repository_ctx, xcode_toolchains)
+    escaped_include_paths.extend(_get_cxx_include_directories(repository_ctx, "-xc"))
+    escaped_include_paths.extend(_get_cxx_include_directories(repository_ctx, "-xc++"))
+    # Always included in case the user has Xcode + the CLT installed, both
+    # paths can be used interchangeably
+    escaped_include_paths.extend(["/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"])
     escaped_cxx_include_directories = []
     for path in escaped_include_paths:
         escaped_cxx_include_directories.append(("            \"%s\"," % path))
